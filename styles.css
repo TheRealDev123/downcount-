@@ -226,6 +226,8 @@ h1 span{color:var(--purple)}
 .field input:focus,.field select:focus,.field textarea:focus{border-color:var(--purple);box-shadow:0 0 0 3px #6d5dfc20}
 .field-hint{display:block;margin-top:6px;color:var(--muted);font-size:12px}
 .form-error{display:none;margin:0 0 16px;color:#bc3d53;font-size:13px;font-weight:650}
+.form-error:not([hidden]){display:block}
+.account-error{margin:0 0 12px!important}
 .form-card .button{width:100%}
 .presets{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:-6px 0 20px;color:var(--muted);font-size:12px}
 .presets button{padding:6px 10px;border:1px solid var(--line);border-radius:20px;color:var(--purple);background:var(--surface);font-size:12px;font-weight:650;cursor:pointer}
@@ -343,6 +345,10 @@ h1 span{color:var(--purple)}
 .settings-card .fine{margin:12px 0 0;font-size:12px}
 .settings-card .row{display:flex;flex-wrap:wrap;gap:8px}
 .settings-card .button{flex:1;min-width:110px}
+.account-card{max-width:560px;margin:26px auto}
+.account-required-note{padding:14px;margin:16px 0;border:1px solid color-mix(in srgb,var(--purple) 24%,var(--line));border-radius:12px;background:color-mix(in srgb,var(--purple) 6%,var(--surface))}
+.account-required-note p{margin:5px 0 8px;color:var(--muted);font-size:13px;line-height:1.55}
+.account-required-note strong{font-size:13px}
 
 /* segmented control, toggle, modal */
 .seg{display:flex;gap:4px;padding:4px;border:1px solid var(--line);border-radius:12px;background:var(--bg);flex-wrap:wrap}
@@ -382,6 +388,7 @@ h1 span{color:var(--purple)}
 @media(max-width:780px){
   .topbar-in{height:56px;padding:0 16px}
   .nav-link{display:none}
+  .nav-link.nav-account{display:inline-flex}
   .tabbar{display:flex}
   footer{display:none}
   main{padding:12px 16px calc(var(--tabbar-h) + var(--sab) + 28px)}

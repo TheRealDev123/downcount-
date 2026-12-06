@@ -27,6 +27,22 @@ const SOUND_KEY = 'downcount.sound.v1';
 const SOUND_STYLE_KEY = 'downcount.soundStyle.v1';
 const FINALE_STYLE_KEY = 'downcount.finaleStyle.v1';
 const FOCUS_STATS_KEY = 'downcount.focusStats.v1';
+const CLOUD_COLLECTIONS = [
+  { key: STORAGE_KEY, name: 'events' },
+  { key: CUSTOM_THEMES_KEY, name: 'themes' },
+  { key: CUSTOM_EMOJIS_KEY, name: 'emojis' }
+];
+const CLOUD_SETTINGS_KEYS = [EXTRAS_KEY, THEME_KEY, SOUND_KEY, SOUND_STYLE_KEY, FINALE_STYLE_KEY, FOCUS_STATS_KEY];
+const CLOUD_KEYS = new Set([...CLOUD_COLLECTIONS.map((item) => item.key), ...CLOUD_SETTINGS_KEYS]);
+let cloudAuth = null;
+let cloudDb = null;
+let cloudUser = null;
+let cloudStatus = 'Connecting to Firebase…';
+let cloudError = '';
+let cloudSyncTimer = null;
+let cloudUnsubscribers = [];
+let applyingCloudData = false;
+let accountPrompt = '';
 const svgI = (body, sz = 18) => `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 const ICON_PIN = svgI('<path d="M9 3h6l-1 6 3 3v1.5H7V12l3-3-1-6Z"/><path d="M12 13.5V21"/>', 16);
 const ICON_SEARCH = svgI('<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>', 16);
@@ -277,7 +293,280 @@ let wakeLockRef = null;
 
 /* --------- storage --------- */
 function readJson(key, fallback) { try { const parsed = JSON.parse(localStorage.getItem(key)); return parsed ?? fallback; } catch { return fallback; } }
-function writeJson(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch { return false; } }
+function writeJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    scheduleCloudSync(key);
+    return true;
+  } catch { return false; }
+}
+
+function setLocalValue(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    scheduleCloudSync(key);
+  } catch {}
+}
+
+function setCloudStatus(status, error = '') {
+  cloudStatus = status;
+  cloudError = error;
+  if (['/settings', '/account', '/create-account', '/login'].includes(parseHash().path)) route();
+}
+
+function syncAccountNavUI() {
+  const link = $('#nav-account-link');
+  if (!link) return;
+  link.textContent = cloudUser ? 'Account' : 'Sign in';
+  link.setAttribute('aria-label', cloudUser ? 'Account' : 'Sign in or create an account');
+}
+
+function requireAccount(action) {
+  if (cloudUser) return true;
+  accountPrompt = action;
+  location.hash = authRouteHash('/account', currentPageReturnTo());
+  return false;
+}
+
+function renderAccountGate(title, message) {
+  app.innerHTML = `<section class="page"><div class="form-card account-card"><h1>${esc(title)}</h1><p>${esc(message)}</p><p>Sign in or create an account to continue.</p><div class="row"><a class="button" href="${esc(authPageHref('/account'))}">Sign in</a><a class="button secondary-button" href="${esc(authPageHref('/create-account'))}">Create account</a></div><a class="back" href="#/">← Back to countdowns</a></div></section>`;
+}
+
+function cloudCollection(uid, name) {
+  return cloudDb.collection('users').doc(uid).collection(name);
+}
+
+function cloudItemId(item) {
+  return encodeURIComponent(String(item.id));
+}
+
+function localCloudData() {
+  const data = {};
+  for (const { key } of CLOUD_COLLECTIONS) {
+    const value = readJson(key, []);
+    data[key] = Array.isArray(value) ? value.filter((item) => item && item.id != null) : [];
+  }
+  data.settings = Object.fromEntries(CLOUD_SETTINGS_KEYS
+    .map((key) => [key, localStorage.getItem(key)])
+    .filter(([, value]) => value !== null));
+  return data;
+}
+
+function applyCloudData(snapshots, settings) {
+  applyingCloudData = true;
+  try {
+    for (const { key, name } of CLOUD_COLLECTIONS) {
+      if (Object.prototype.hasOwnProperty.call(snapshots, name)) {
+        localStorage.setItem(key, JSON.stringify(snapshots[name] || []));
+      }
+    }
+    if (settings) {
+      for (const [key, value] of Object.entries(settings)) {
+        if (CLOUD_SETTINGS_KEYS.includes(key) && typeof value === 'string') localStorage.setItem(key, value);
+      }
+    }
+  } finally {
+    applyingCloudData = false;
+  }
+}
+
+function mergeCloudData(local, remote, remoteSettings) {
+  const merged = {};
+  for (const { key, name } of CLOUD_COLLECTIONS) {
+    const items = new Map((local[key] || []).map((item) => [String(item.id), item]));
+    for (const item of remote[name] || []) items.set(String(item.id), item);
+    merged[name] = [...items.values()];
+  }
+  merged.settings = { ...local.settings, ...remoteSettings };
+  return merged;
+}
+
+async function writeCloudData(uid) {
+  const data = localCloudData();
+  const batch = cloudDb.batch();
+  for (const { key, name } of CLOUD_COLLECTIONS) {
+    const collection = cloudCollection(uid, name);
+    const current = await collection.get();
+    const items = data[key];
+    const ids = new Set(items.map(cloudItemId));
+    for (const item of items) batch.set(collection.doc(cloudItemId(item)), item);
+    current.docs.forEach((doc) => { if (!ids.has(doc.id)) batch.delete(doc.ref); });
+  }
+  const settingsRef = cloudCollection(uid, 'settings').doc('app');
+  const settings = await settingsRef.get();
+  if (Object.keys(data.settings).length) batch.set(settingsRef, { values: data.settings });
+  else if (settings.exists) batch.delete(settingsRef);
+  await batch.commit();
+}
+
+async function readCloudData(uid) {
+  const entries = await Promise.all([
+    ...CLOUD_COLLECTIONS.map(async ({ name }) => [name, await cloudCollection(uid, name).get()]),
+    cloudCollection(uid, 'settings').doc('app').get().then((snapshot) => ['settings', snapshot])
+  ]);
+  const result = {};
+  for (const [name, snapshot] of entries) {
+    result[name] = name === 'settings'
+      ? (snapshot.exists && snapshot.data().values && typeof snapshot.data().values === 'object' ? snapshot.data().values : {})
+      : snapshot.docs.map((doc) => doc.data());
+  }
+  return result;
+}
+
+function watchCloudData(uid) {
+  for (const { name, key } of CLOUD_COLLECTIONS) {
+    const unsubscribe = cloudCollection(uid, name).onSnapshot((snapshot) => {
+      if (snapshot.metadata.hasPendingWrites) return;
+      applyingCloudData = true;
+      try { localStorage.setItem(key, JSON.stringify(snapshot.docs.map((doc) => doc.data()))); }
+      finally { applyingCloudData = false; }
+      if (parseHash().path !== '/embed') route();
+    }, (error) => setCloudStatus('Cloud sync failed.', error.message));
+    cloudUnsubscribers.push(unsubscribe);
+  }
+  const settingsUnsubscribe = cloudCollection(uid, 'settings').doc('app').onSnapshot((snapshot) => {
+    if (snapshot.metadata.hasPendingWrites || !snapshot.exists) return;
+    applyCloudData({}, snapshot.data().values || {});
+    applyTheme();
+    if (parseHash().path !== '/embed') route();
+  }, (error) => setCloudStatus('Cloud sync failed.', error.message));
+  cloudUnsubscribers.push(settingsUnsubscribe);
+}
+
+async function syncSignedInUser(user) {
+  cloudUnsubscribers.forEach((unsubscribe) => unsubscribe());
+  cloudUnsubscribers = [];
+  cloudUser = user;
+  syncAccountNavUI();
+  if (!user) {
+    cloudStatus = 'Not signed in. Your data stays on this device.';
+    cloudError = '';
+    if (['/settings', '/account', '/create-account', '/login'].includes(parseHash().path)) route();
+    return;
+  }
+
+  accountPrompt = '';
+  const returnTo = authReturnTo();
+  cloudStatus = 'Loading your cloud data…';
+  cloudError = '';
+  if (['/settings', '/account', '/create-account', '/login'].includes(parseHash().path)) route();
+  try {
+    const [remote, local] = await Promise.all([readCloudData(user.uid), Promise.resolve(localCloudData())]);
+    const merged = mergeCloudData(local, remote, remote.settings);
+    applyCloudData(merged, merged.settings);
+    await writeCloudData(user.uid);
+    watchCloudData(user.uid);
+    setCloudStatus('Cloud sync is on.');
+    finishAuthRedirect(returnTo);
+  } catch (error) {
+    setCloudStatus('Could not sync your data.', error.message);
+    if (returnTo) {
+      showNotice(`Signed in, but cloud sync failed: ${error.message}`);
+      finishAuthRedirect(returnTo);
+    }
+  }
+}
+
+function scheduleCloudSync(key) {
+  if (applyingCloudData || !CLOUD_KEYS.has(key) || !cloudUser || !cloudDb) return;
+  clearTimeout(cloudSyncTimer);
+  cloudSyncTimer = setTimeout(async () => {
+    try {
+      cloudStatus = 'Syncing your data…';
+      cloudError = '';
+      if (parseHash().path === '/settings') route();
+      await writeCloudData(cloudUser.uid);
+      setCloudStatus('Cloud sync is on.');
+    } catch (error) {
+      setCloudStatus('Could not sync your data.', error.message);
+    }
+  }, 600);
+}
+
+function initializeFirebase() {
+  syncAccountNavUI();
+  const config = window.DOWNCOUNT_FIREBASE_CONFIG;
+  if (!config || !config.apiKey || !config.projectId) {
+    cloudStatus = 'Firebase is not configured. Check the Firebase web config and SDK connection.';
+    return;
+  }
+  const sdkFiles = [
+    'https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js',
+    'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js',
+    'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js'
+  ];
+  const loadSdk = (src) => new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = src;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error(`Could not load Firebase SDK: ${src}`));
+    document.head.appendChild(script);
+  });
+  cloudStatus = 'Connecting to Firebase…';
+  sdkFiles.reduce((chain, src) => chain.then(() => loadSdk(src)), Promise.resolve())
+    .then(() => {
+      const firebaseApp = firebase.apps.length ? firebase.app() : firebase.initializeApp(config);
+      cloudAuth = firebaseApp.auth();
+      cloudDb = firebaseApp.firestore();
+      cloudAuth.onAuthStateChanged(syncSignedInUser, (error) => setCloudStatus('Firebase sign-in failed.', error.message));
+    })
+    .catch((error) => setCloudStatus('Firebase could not start.', error.message));
+}
+
+function authErrorMessage(error) {
+  const messages = {
+    'auth/email-already-in-use': 'An account already uses this email. Try signing in instead.',
+    'auth/invalid-credential': 'That email or password is incorrect.',
+    'auth/invalid-email': 'Enter a valid email address.',
+    'auth/operation-not-allowed': 'This sign-in method is not enabled in Firebase Authentication.',
+    'auth/popup-closed-by-user': 'The Google sign-in window was closed before finishing.',
+    'auth/popup-blocked': 'Your browser blocked the Google sign-in window. Allow pop-ups and try again.',
+    'auth/weak-password': 'Choose a password with at least 6 characters.',
+    'auth/network-request-failed': 'Network request failed. Check your connection and try again.'
+  };
+  return messages[error.code] || error.message || 'Sign-in failed. Please try again.';
+}
+
+async function handleEmailAuth(mode) {
+  const email = $('#auth-email', app).value.trim();
+  const password = $('#auth-password', app).value;
+  const name = mode === 'create' ? $('#auth-name', app).value.trim() : '';
+  const errorEl = $('#auth-error', app);
+  errorEl.hidden = true;
+  if (mode === 'create' && !name) {
+    errorEl.textContent = 'Enter your name.';
+    errorEl.hidden = false;
+    return;
+  }
+  let accountCreated = false;
+  try {
+    if (mode === 'create') {
+      const credential = await cloudAuth.createUserWithEmailAndPassword(email, password);
+      accountCreated = true;
+      await credential.user.updateProfile({ displayName: name });
+      if (['/account', '/create-account', '/login'].includes(parseHash().path)) route();
+    } else await cloudAuth.signInWithEmailAndPassword(email, password);
+  } catch (error) {
+    const message = accountCreated
+      ? `Your account was created, but your name could not be saved: ${authErrorMessage(error)}`
+      : authErrorMessage(error);
+    if (errorEl.isConnected) {
+      errorEl.textContent = message;
+      errorEl.hidden = false;
+    } else showNotice(message);
+  }
+}
+
+async function handleGoogleAuth() {
+  const errorEl = $('#auth-error', app);
+  errorEl.hidden = true;
+  try {
+    await cloudAuth.signInWithPopup(new firebase.auth.GoogleAuthProvider());
+  } catch (error) {
+    errorEl.textContent = authErrorMessage(error);
+    errorEl.hidden = false;
+  }
+}
 
 const newId = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
 
@@ -557,15 +846,15 @@ const pad = (n) => String(n).padStart(2, '0');
 
 // Sound is strictly OFF by default; only true if explicitly set to '1' in Settings
 function isSoundEnabled() { return localStorage.getItem(SOUND_KEY) === '1'; }
-function setSoundEnabled(on) { try { localStorage.setItem(SOUND_KEY, on ? '1' : '0'); } catch {} }
+function setSoundEnabled(on) { setLocalValue(SOUND_KEY, on ? '1' : '0'); }
 function getSoundStyle() { const s = localStorage.getItem(SOUND_STYLE_KEY); return SOUND_STYLES.some(([k]) => k === s) ? s : 'chime'; }
-function setSoundStyle(s) { try { localStorage.setItem(SOUND_STYLE_KEY, s); } catch {} }
+function setSoundStyle(s) { setLocalValue(SOUND_STYLE_KEY, s); }
 function getFinaleStyle() {
   if (!getExtras().extraFinals) return 'confetti';
   const s = localStorage.getItem(FINALE_STYLE_KEY);
   return FINALE_STYLES.some(([k]) => k === s) ? s : 'confetti';
 }
-function setFinaleStyle(s) { try { localStorage.setItem(FINALE_STYLE_KEY, s); } catch {} }
+function setFinaleStyle(s) { setLocalValue(FINALE_STYLE_KEY, s); }
 
 function playChime(forceStyle) {
   if (!isSoundEnabled() && !forceStyle) return;
@@ -756,6 +1045,37 @@ function parseHash() {
   const h = location.hash.slice(1) || '/';
   const i = h.indexOf('?');
   return { path: i < 0 ? h : h.slice(0, i), params: new URLSearchParams(i < 0 ? '' : h.slice(i + 1)) };
+}
+
+const AUTH_PATHS = new Set(['/account', '/create-account', '/login']);
+function safeReturnPath(value) {
+  if (typeof value !== 'string' || value.length > 20000 || !value.startsWith('/') || value.startsWith('//') || value.includes('\\') || /[\u0000-\u001f]/.test(value)) return '';
+  return AUTH_PATHS.has(value.split('?')[0]) ? '' : value;
+}
+function authReturnTo() {
+  const { path, params } = parseHash();
+  return AUTH_PATHS.has(path) ? safeReturnPath(params.get('return') || '') : '';
+}
+function currentPageReturnTo() {
+  const { path } = parseHash();
+  return AUTH_PATHS.has(path) ? authReturnTo() : safeReturnPath(location.hash.slice(1) || '/');
+}
+function authRouteHash(path, returnTo) {
+  const authPath = AUTH_PATHS.has(path) ? path : '/account';
+  const safeTarget = safeReturnPath(returnTo);
+  if (!safeTarget) return authPath;
+  const params = new URLSearchParams({ return: safeTarget });
+  return `${authPath}?${params.toString()}`;
+}
+function authPageHref(path) {
+  return `#${authRouteHash(path, currentPageReturnTo())}`;
+}
+function finishAuthRedirect(returnTo) {
+  const safeTarget = safeReturnPath(returnTo);
+  if (!safeTarget || !AUTH_PATHS.has(parseHash().path) || authReturnTo() !== safeTarget) return false;
+  accountPrompt = '';
+  location.hash = safeTarget;
+  return true;
 }
 
 function evFromParams(p) {
@@ -1615,6 +1935,7 @@ function celebrateFinale(emojiChar = '🎉', forcedMode) {
 
 /* --------- Export High-Res PNG Share Card --------- */
 async function exportShareImage(ev) {
+  if (!requireAccount('download or share a countdown')) return;
   const canvas = document.createElement('canvas');
   canvas.width = 1200;
   canvas.height = 630;
@@ -1740,7 +2061,7 @@ function cardHtml(ev) {
     + `<span class="chip" data-live="${ev.end}"></span></a>`
     + `<div class="saved-actions">`
     + `<button class="pin-btn ${ev.pinned ? 'on' : ''}" type="button" data-pin="${esc(ev.id)}" title="${ev.pinned ? 'Unpin' : 'Pin to top'}">${ICON_PIN}</button>`
-    + `<button type="button" data-share="${esc(ev.id)}">Share</button>`
+    + `<button type="button" data-share="${esc(ev.id)}">${cloudUser ? 'Share' : 'Sign in to share'}</button>`
     + `<button type="button" data-edit="${esc(ev.id)}">Edit</button>`
     + `<button class="remove-event" type="button" data-remove="${esc(ev.id)}">Remove</button>`
     + `</div></article>`;
@@ -1751,7 +2072,7 @@ function renderHome() {
   const events = readEvents();
   if (!events.length) {
     const demo = normalize({ name: 'Summer vacation', end: Date.now() + ((12 * 24 + 8) * 3600 + 34 * 60 + 56) * 1000, start: Date.now() - 20 * DAY, emoji: '🏖️', style: 'ocean', display: ex.clockModes ? 'flip' : 'cards', fx: ex.particles ? 'sparkles' : 'none', category: 'Travel', note: 'Flights booked & bags packed!' });
-    app.innerHTML = `<section class="hero"><div><div class="eyebrow"><span class="eyebrow-dot"></span> A LITTLE SOMETHING TO LOOK FORWARD TO</div><h1>Countdown to <span>anything</span> that matters</h1><p class="hero-copy">Create clean, customizable live countdowns with your own custom themes and uploaded emojis. Share them with a link, export a PNG card, or embed them anywhere.</p><div class="hero-btns"><a class="button" href="#/create">+ Create a countdown</a><a class="button secondary-button" href="#/themes">Theme Studio</a><a class="button secondary-button" href="#/animations">Animation Maker</a>${ex.focusStudio ? '<a class="button secondary-button" href="#/focus">Focus Timer</a>' : '<a class="button secondary-button" href="#/settings">Cool Extras in Settings</a>'}</div></div><div class="preview-wrap"><div class="preview-glow"></div><div class="preview">${widgetHtml(demo, { showMilestones: true })}</div></div></section><section class="features">${FEATURES.map(([title, text]) => `<div class="feature"><h3>${esc(title)}</h3><p>${esc(text)}</p></div>`).join('')}</section>`;
+    app.innerHTML = `<section class="hero"><div><div class="eyebrow"><span class="eyebrow-dot"></span> A LITTLE SOMETHING TO LOOK FORWARD TO</div><h1>Countdown to <span>anything</span> that matters</h1><p class="hero-copy">${cloudUser ? 'Create clean, customizable live countdowns with your own custom themes and uploaded emojis. Share them with a link, export a PNG card, or embed them anywhere.' : 'Create a basic countdown with a default theme and emoji. Sign in or create an account to customize themes or emojis and share countdowns.'}</p><div class="hero-btns"><a class="button" href="#/create">+ Create a countdown</a>${cloudUser ? '<a class="button secondary-button" href="#/themes">Theme Studio</a><a class="button secondary-button" href="#/animations">Animation Maker</a>' : '<a class="button secondary-button" href="#/account">Sign in</a><a class="button secondary-button" href="#/create-account">Create account</a>'}${ex.focusStudio ? '<a class="button secondary-button" href="#/focus">Focus Timer</a>' : '<a class="button secondary-button" href="#/settings">Cool Extras in Settings</a>'}</div></div><div class="preview-wrap"><div class="preview-glow"></div><div class="preview">${widgetHtml(demo, { showMilestones: true })}</div></div></section><section class="features">${FEATURES.map(([title, text]) => `<div class="feature"><h3>${esc(title)}</h3><p>${esc(!cloudUser && ['Custom Theme Studio', 'Emoji Picker & Upload', 'PNG Share Cards', 'Share & Embed Anywhere'].includes(title) ? `${text} Sign in or create an account to unlock.` : text)}</p></div>`).join('')}</section>`;
     return;
   }
 
@@ -1865,6 +2186,7 @@ function resizeImageFileToDataUrl(file, maxSize = 96) {
 }
 
 function openEmojiPickerModal(currentEmoji, onSelect) {
+  if (!requireAccount('customize countdown emojis')) return;
   closeModal();
   const state = { query: '', cat: 'All' };
   const root = document.createElement('div');
@@ -1982,9 +2304,10 @@ function renderAnimChipHtml(key, label, activeKey) {
 
 function renderForm(existing) {
   const ex = getExtras();
+  const isGuest = !cloudUser;
   const editing = !!existing;
   const st = {
-    emoji: existing ? (existing.emoji || '') : '',
+    emoji: existing ? existing.emoji : '✨',
     style: existing ? existing.style : 'classic',
     animId: existing && existing.animId ? existing.animId : 'none',
     display: existing ? existing.display : 'cards',
@@ -2004,27 +2327,30 @@ function renderForm(existing) {
     const quickSet = [...QUICK_EMOJIS];
     if (st.emoji && !quickSet.includes(st.emoji) && !st.emoji.startsWith('ce_')) quickSet.unshift(st.emoji);
 
-    app.innerHTML = `<section class="page wide"><a class="back" href="#/">← Back</a><div class="form-grid"><div class="form-card"><h1>${editing ? 'Edit countdown' : 'New countdown'}</h1><p>Set a target date, pick or upload an emoji, and customize the theme.</p><form id="cd-form">`
+    const customizationFields = isGuest
+      ? `<div class="account-required-note"><strong>Want more options?</strong><p>Sign in or create an account to choose emojis, customize themes, and share countdowns.</p><a class="text-link" href="#/account">Sign in</a> · <a class="text-link" href="#/create-account">Create account →</a></div>`
+      : `<div class="field-row-2"><div class="field" style="margin:0"><label for="event-cat">Category</label><select id="event-cat">${CATEGORIES.map((c) => `<option value="${esc(c)}"${st.category === c ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></div>`
+        + `<div class="field" style="margin:0"><label for="event-rep">Repeat cycle</label><select id="event-rep">${REPEATS.map(([v, l]) => `<option value="${v}"${st.repeat === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div></div>`
+        + `<div class="field"><label for="event-note">Optional note or milestone subtitle</label><input id="event-note" type="text" maxlength="140" placeholder="e.g. Flight JL 005 departs Terminal 1" value="${editing && existing.note ? esc(existing.note) : ''}"></div>`
+        + `<div class="field"><div class="field-label"><span>Emoji / Custom Sticker</span><button type="button" class="text-link" id="open-emoji-picker">Browse 70+ & Upload Custom…</button></div>`
+        + `<div class="emoji-row">`
+        + customEmojis.map((ce) => `<button type="button" data-emoji="${esc(ce.id)}" title="${esc(ce.name)}"><img class="emoji-btn-img" src="${esc(ce.dataUrl)}" alt="${esc(ce.name)}"></button>`).join('')
+        + quickSet.map((e) => `<button type="button" data-emoji="${esc(e)}">${renderEmoji(e)}</button>`).join('')
+        + `<button type="button" class="emoji-more-btn" id="open-emoji-picker-btn">＋ Picker / Upload</button>`
+        + `</div></div>`
+        + `<div class="field"><div class="field-label"><span>Theme</span><a class="text-link" href="#/themes">Open Theme Studio →</a></div>`
+        + `<div class="style-row">${Object.entries(stylesMap).map(([k, label]) => renderStyleChipHtml(k, label, st.style)).join('')}<button type="button" class="style-chip custom-chip-btn" id="quick-theme-modal">＋ New Custom Theme</button></div></div>`
+        + `<div class="field"><div class="field-label"><span>Custom Animation (Optional)</span><a class="text-link" href="#/animations">Open Animation Maker →</a></div>`
+        + `<div class="style-row">${Object.entries(animsMap).map(([k, label]) => renderAnimChipHtml(k, label, st.animId)).join('')}<a class="style-chip custom-chip-btn" href="#/animations" style="text-decoration:none">＋ Make Your Own Animation</a></div></div>`
+        + (ex.clockModes ? `<div class="field"><label>Clock Display Mode</label><div class="seg" id="disp-seg">${DISPLAY_MODES.map(([k, l]) => `<button type="button" data-disp="${k}" class="${st.display === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>` : '')
+        + (ex.particles ? `<div class="field"><label>Ambient Particle Effect</label><div class="seg" id="fx-seg">${PARTICLE_FX.map(([k, l]) => `<button type="button" data-fx="${k}" class="${st.fx === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>` : '')
+        + (ex.clockModes ? `<div class="opt-row" style="margin-bottom:18px"><span>Show High-Precision Tenths of a Second (.0)</span><button type="button" class="toggle ${st.showMs ? 'on' : ''}" id="toggle-ms"></button></div>` : '');
+
+    app.innerHTML = `<section class="page wide"><a class="back" href="#/">← Back</a><div class="form-grid"><div class="form-card"><h1>${editing ? 'Edit countdown' : 'New countdown'}</h1><p>${isGuest ? 'Create a basic countdown with the default emoji and theme.' : 'Set a target date, pick or upload an emoji, and customize the theme.'}</p><form id="cd-form">`
       + `<div class="field"><label for="event-name">Event name</label><input id="event-name" type="text" maxlength="70" required placeholder="e.g. Vacation in Kyoto" value="${editing ? esc(existing.name) : ''}"></div>`
       + `<div class="field"><label for="event-date">Target date & time</label><input id="event-date" type="datetime-local" required value="${editing ? localDate(new Date(existing.end)) : ''}"></div>`
       + `<div class="field-label">Quick time presets</div><div class="presets"><button type="button" data-add="15m">+15 min</button><button type="button" data-add="1h">+1 hour</button><button type="button" data-add="1d">+1 day</button><button type="button" data-add="7d">+1 week</button><button type="button" data-add="30d">+1 month</button><button type="button" data-add="365d">+1 year</button></div>`
-      + `<div class="field-row-2"><div class="field" style="margin:0"><label for="event-cat">Category</label><select id="event-cat">${CATEGORIES.map((c) => `<option value="${esc(c)}"${st.category === c ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></div>`
-      + `<div class="field" style="margin:0"><label for="event-rep">Repeat cycle</label><select id="event-rep">${REPEATS.map(([v, l]) => `<option value="${v}"${st.repeat === v ? ' selected' : ''}>${l}</option>`).join('')}</select></div></div>`
-      + `<div class="field"><label for="event-note">Optional note or milestone subtitle</label><input id="event-note" type="text" maxlength="140" placeholder="e.g. Flight JL 005 departs Terminal 1" value="${editing && existing.note ? esc(existing.note) : ''}"></div>`
-      + `<div class="field"><div class="field-label"><span>Emoji / Custom Sticker (Optional)</span><button type="button" class="text-link" id="open-emoji-picker">Browse 70+ & Upload Custom…</button></div>`
-      + `<div class="emoji-row">`
-      + `<button type="button" class="emoji-none-btn" data-emoji="">⊘ None</button>`
-      + customEmojis.map((ce) => `<button type="button" data-emoji="${esc(ce.id)}" title="${esc(ce.name)}"><img class="emoji-btn-img" src="${esc(ce.dataUrl)}" alt="${esc(ce.name)}"></button>`).join('')
-      + quickSet.map((e) => `<button type="button" data-emoji="${esc(e)}">${renderEmoji(e)}</button>`).join('')
-      + `<button type="button" class="emoji-more-btn" id="open-emoji-picker-btn">＋ Picker / Upload</button>`
-      + `</div></div>`
-      + `<div class="field"><div class="field-label"><span>Theme</span><a class="text-link" href="#/themes">Open Theme Studio →</a></div>`
-      + `<div class="style-row">${Object.entries(stylesMap).map(([k, label]) => renderStyleChipHtml(k, label, st.style)).join('')}<button type="button" class="style-chip custom-chip-btn" id="quick-theme-modal">＋ New Custom Theme</button></div></div>`
-      + `<div class="field"><div class="field-label"><span>Custom Animation (Optional)</span><a class="text-link" href="#/animations">Open Animation Maker App →</a></div>`
-      + `<div class="style-row">${Object.entries(animsMap).map(([k, label]) => renderAnimChipHtml(k, label, st.animId)).join('')}<a class="style-chip custom-chip-btn" href="#/animations" style="text-decoration:none">＋ Make Your Own Animation</a></div></div>`
-      + (ex.clockModes ? `<div class="field"><label>Clock Display Mode</label><div class="seg" id="disp-seg">${DISPLAY_MODES.map(([k, l]) => `<button type="button" data-disp="${k}" class="${st.display === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>` : '')
-      + (ex.particles ? `<div class="field"><label>Ambient Particle Effect</label><div class="seg" id="fx-seg">${PARTICLE_FX.map(([k, l]) => `<button type="button" data-fx="${k}" class="${st.fx === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>` : '')
-      + (ex.clockModes ? `<div class="opt-row" style="margin-bottom:18px"><span>Show High-Precision Tenths of a Second (.0)</span><button type="button" class="toggle ${st.showMs ? 'on' : ''}" id="toggle-ms"></button></div>` : '')
+      + customizationFields
       + `<p class="form-error" id="form-error"></p><button class="button" type="submit">${editing ? 'Save changes' : 'Create & view countdown'}</button></form></div>`
       + `<div class="preview-pane"><div class="eyebrow"><span class="eyebrow-dot"></span> LIVE PREVIEW</div><div id="form-preview"></div></div></div></section>`;
 
@@ -2037,8 +2363,8 @@ function renderForm(existing) {
     else if (!dateInput.value) dateInput.value = localDate(new Date(Date.now() + 7 * DAY));
 
     const sync = () => {
-      st.category = catInput.value;
-      st.repeat = repInput.value;
+      if (catInput) st.category = catInput.value;
+      if (repInput) st.repeat = repInput.value;
       $$('[data-emoji]', app).forEach((b) => b.classList.toggle('on', b.dataset.emoji === st.emoji));
       $$('[data-style]', app).forEach((b) => b.classList.toggle('on', b.dataset.style === st.style));
       $$('[data-anim]', app).forEach((b) => b.classList.toggle('on', b.dataset.anim === st.animId));
@@ -2059,7 +2385,7 @@ function renderForm(existing) {
         showMs: st.showMs,
         category: st.category,
         repeat: st.repeat,
-        note: noteInput.value.trim()
+        note: noteInput ? noteInput.value.trim() : (existing ? existing.note : '')
       });
       $('#form-preview').innerHTML = widgetHtml(ev, { showMilestones: true });
       tickAll();
@@ -2067,9 +2393,9 @@ function renderForm(existing) {
 
     nameInput.addEventListener('input', sync);
     dateInput.addEventListener('input', sync);
-    noteInput.addEventListener('input', sync);
-    catInput.addEventListener('change', sync);
-    repInput.addEventListener('change', sync);
+    if (noteInput) noteInput.addEventListener('input', sync);
+    if (catInput) catInput.addEventListener('change', sync);
+    if (repInput) repInput.addEventListener('change', sync);
 
     $$('[data-emoji]', app).forEach((b) => b.addEventListener('click', () => { st.emoji = b.dataset.emoji; buzz(); sync(); }));
     $$('[data-style]', app).forEach((b) => b.addEventListener('click', () => { st.style = b.dataset.style; buzz(); sync(); }));
@@ -2079,35 +2405,37 @@ function renderForm(existing) {
     const msBtn = $('#toggle-ms');
     if (msBtn) msBtn.addEventListener('click', () => { st.showMs = !st.showMs; buzz(); sync(); });
 
-    const handleEmojiModal = () => {
-      const savedName = nameInput.value;
-      const savedDate = dateInput.value;
-      const savedNote = noteInput.value;
-      openEmojiPickerModal(st.emoji, (picked) => {
-        st.emoji = picked;
-        drawForm();
-        $('#event-name').value = savedName;
-        $('#event-date').value = savedDate;
-        $('#event-note').value = savedNote;
-        $('#event-name').dispatchEvent(new Event('input'));
-      });
-    };
-    $('#open-emoji-picker').addEventListener('click', handleEmojiModal);
-    $('#open-emoji-picker-btn').addEventListener('click', handleEmojiModal);
+    if (!isGuest) {
+      const handleEmojiModal = () => {
+        const savedName = nameInput.value;
+        const savedDate = dateInput.value;
+        const savedNote = noteInput.value;
+        openEmojiPickerModal(st.emoji, (picked) => {
+          st.emoji = picked;
+          drawForm();
+          $('#event-name').value = savedName;
+          $('#event-date').value = savedDate;
+          $('#event-note').value = savedNote;
+          $('#event-name').dispatchEvent(new Event('input'));
+        });
+      };
+      $('#open-emoji-picker').addEventListener('click', handleEmojiModal);
+      $('#open-emoji-picker-btn').addEventListener('click', handleEmojiModal);
 
-    $('#quick-theme-modal').addEventListener('click', () => {
-      const savedName = nameInput.value;
-      const savedDate = dateInput.value;
-      const savedNote = noteInput.value;
-      openQuickThemeEditorModal(null, (createdTheme) => {
-        st.style = createdTheme.id;
-        drawForm();
-        $('#event-name').value = savedName;
-        $('#event-date').value = savedDate;
-        $('#event-note').value = savedNote;
-        $('#event-name').dispatchEvent(new Event('input'));
+      $('#quick-theme-modal').addEventListener('click', () => {
+        const savedName = nameInput.value;
+        const savedDate = dateInput.value;
+        const savedNote = noteInput.value;
+        openQuickThemeEditorModal(null, (createdTheme) => {
+          st.style = createdTheme.id;
+          drawForm();
+          $('#event-name').value = savedName;
+          $('#event-date').value = savedDate;
+          $('#event-note').value = savedNote;
+          $('#event-name').dispatchEvent(new Event('input'));
+        });
       });
-    });
+    }
 
     $$('[data-add]').forEach((b) => b.addEventListener('click', () => {
       const map = { '15m': 9e5, '1h': 36e5, '1d': DAY, '7d': 7 * DAY, '30d': 30 * DAY, '365d': 365 * DAY };
@@ -2139,7 +2467,7 @@ function renderForm(existing) {
         showMs: st.showMs,
         category: st.category,
         repeat: st.repeat,
-        note: noteInput.value.trim(),
+        note: noteInput ? noteInput.value.trim() : (existing ? existing.note : ''),
         pinned: st.pinned,
         checklist: st.checklist
       });
@@ -2179,6 +2507,7 @@ function randomHarmonyPalette() {
 }
 
 function openQuickThemeEditorModal(existingTheme, onSave) {
+  if (!requireAccount('create or customize themes')) return;
   closeModal();
   const draft = normalizeCustomThemeObj(existingTheme || {
     id: 'ct_' + newId(),
@@ -2249,6 +2578,10 @@ function openQuickThemeEditorModal(existingTheme, onSave) {
 }
 
 function renderThemeStudio() {
+  if (!cloudUser) {
+    renderAccountGate('Theme Studio', 'Sign in or create an account to create, save, and use custom themes.');
+    return;
+  }
   const ex = getExtras();
   let activeDraft = normalizeCustomThemeObj({
     id: 'ct_' + newId(),
@@ -2435,6 +2768,11 @@ function findHitKeyframeItemIndex(items, nx, ny) {
 
 function renderAnimationMaker() {
   cleanupAnimationMakerApp();
+
+  if (!cloudUser) {
+    renderAccountGate('Animation Maker', 'Sign in or create an account to create and use custom animations.');
+    return;
+  }
 
   if (!isAppInstalledForAnim()) {
     const demoEv = normalize({
@@ -3619,8 +3957,8 @@ function renderCountdown() {
       + `</div></div>`
       + (canRollRepeat && saved ? `<div style="margin-top:12px"><button class="button" id="roll-repeat" type="button" style="width:100%">Roll over to next ${esc(stored.repeat)} occurrence</button></div>` : '')
       + `<div class="action-row">`
-      + `<button class="button" id="share" type="button">Share</button>`
-      + `<button class="button secondary-button" id="export-img" type="button">PNG Card</button>`
+      + `<button class="button" id="share" type="button">${cloudUser ? 'Share' : 'Sign in to share'}</button>`
+      + `<button class="button secondary-button" id="export-img" type="button">${cloudUser ? 'PNG Card' : 'Sign in to share PNG'}</button>`
       + `<button class="button secondary-button" id="remind-me" type="button">Reminder</button>`
       + `<button class="button secondary-button" id="add-cal" type="button">Calendar</button>`
       + `<button class="button secondary-button" id="celebrate-now" type="button">Celebrate</button>`
@@ -3634,7 +3972,7 @@ function renderCountdown() {
         + `<div class="detail-card"><h3><span>World Launch Times</span><small style="color:var(--muted)">Global Sync</small></h3>`
         + `<div class="tz-list">${worldZones.map(([label, tz]) => `<div class="tz-row"><strong>${label}</strong><span>${esc(formatZoneTime(stored.end, tz))}</span></div>`).join('')}</div>`
         + `</div></div>`) : '')
-      + `<div class="countdown-actions">${saved ? `<a href="#/edit/${encodeURIComponent(stored.id)}">Edit countdown</a>` : ''}<a href="#/themes">Theme Studio</a><a href="#/animations">Animation Maker</a><button type="button" id="open-embed-direct">Embed on a website</button></div></section>`;
+      + `<div class="countdown-actions"><a href="#/edit/${encodeURIComponent(stored.id)}">Edit countdown</a><a href="${cloudUser ? '#/themes' : '#/account'}">${cloudUser ? 'Theme Studio' : 'Sign in for themes'}</a><button type="button" id="open-embed-direct">${cloudUser ? 'Embed on a website' : 'Sign in to embed'}</button></div></section>`;
 
     const addBtn = $('#add-to-page');
     if (addBtn) addBtn.addEventListener('click', () => {
@@ -3799,6 +4137,7 @@ function embedCode(ev, st) {
 function closeModal() { modalRoot.textContent = ''; document.body.classList.remove('modal-open'); }
 
 function openShare(ev, initialTab = 'link') {
+  if (!requireAccount('share this countdown')) return;
   closeModal();
   const st = { style: ev.style, tab: initialTab, size: 'wide', title: true, fmt: 'iframe' };
   const stylesMap = getAllStylesMap();
@@ -3890,7 +4229,7 @@ function applyTheme() {
 }
 
 function setThemePref(v) {
-  try { localStorage.setItem(THEME_KEY, v); } catch { /* ignore */ }
+  setLocalValue(THEME_KEY, v);
   const root = document.documentElement; root.classList.add('theme-anim');
   applyTheme();
   clearTimeout(setThemePref.t); setThemePref.t = setTimeout(() => root.classList.remove('theme-anim'), 450);
@@ -4109,8 +4448,9 @@ function moreRow(href, title, sub, pill = '', id = '') {
 function renderMore() {
   const ex = getExtras();
   app.innerHTML = `<section class="page"><h1 class="page-title">More</h1><div class="more-list">`
-    + moreRow('#/login', 'Log in', 'Save your countdowns to an account', '<span class="soon-pill">Coming later</span>')
-    + moreRow('#/news', 'News', 'What’s new and what’s coming', '<span class="soon-pill try">Log in to try</span>')
+    + moreRow('#/account', cloudUser ? 'Account' : 'Sign in', cloudUser ? 'Manage your account and cloud sync' : 'Save your countdowns to an account')
+    + (cloudUser ? '' : moreRow('#/create-account', 'Create account', 'Sync countdowns across your devices'))
+    + moreRow('#/news', 'News', 'What’s new and what’s coming')
     + moreRow('#/settings', 'Settings', 'Appearance, extras, notifications and data')
     + moreRow('', 'Share my data', 'Move your countdowns to another device', '', 'more-share')
     + moreRow('#/download', 'Download app', 'Install on Windows, iOS or Android')
@@ -4120,13 +4460,6 @@ function renderMore() {
     + '</div></section>';
   $('#more-share').addEventListener('click', openShareData);
 }
-function renderLogin() {
-  app.innerHTML = `<section class="page login-page"><a class="back" href="#/more">← Back</a><div class="login-card"><span class="soon-pill big">Coming later</span><h1 class="page-title">Login coming later</h1>`
-    + `<p class="download-lead">Accounts aren’t ready yet. For now everything you make stays on this device. To use your countdowns on another device, try <button type="button" class="text-link" id="login-share">Share my data</button>.</p>`
-    + `<div class="login-form" aria-disabled="true"><div class="field"><label for="login-email">Email</label><input id="login-email" type="email" placeholder="you@example.com" disabled></div><div class="field"><label for="login-pass">Password</label><input id="login-pass" type="password" placeholder="Password" disabled></div><button class="button" type="button" disabled>Log in</button></div>`
-    + `<p class="small-note">Login is coming later. Nothing is collected on this page.</p></div></section>`;
-  $('#login-share').addEventListener('click', openShareData);
-}
 const NEWS_ITEMS = [
   ['Sync across devices', 'Open Downcount on your phone, tablet and computer and see the same countdowns everywhere.'],
   ['Cloud backup', 'Keep your countdowns safe if you clear your browser or switch phones.'],
@@ -4135,8 +4468,8 @@ const NEWS_ITEMS = [
 ];
 function renderNews() {
   app.innerHTML = `<section class="page"><a class="back" href="#/more">← Back</a><h1 class="page-title">News</h1>`
-    + `<p class="download-lead">New things we’re building. They need an account, so you’ll be able to log in to try them once login is ready.</p>`
-    + `<div class="news-list">${NEWS_ITEMS.map(([t, d]) => `<article class="news-card"><div><span class="soon-pill try">Log in to try</span><h3>${t}</h3><p>${d}</p></div><a class="button secondary-button small-button" href="#/login">Log in to try</a></article>`).join('')}</div>`
+    + `<p class="download-lead">These ideas are in development. Sign in now to sync your countdowns and get started.</p>`
+    + `<div class="news-list">${NEWS_ITEMS.map(([t, d]) => `<article class="news-card"><div><span class="soon-pill try">Coming soon</span><h3>${t}</h3><p>${d}</p></div><a class="button secondary-button small-button" href="#/account">Sign in</a></article>`).join('')}</div>`
     + `<h2 class="news-sub">Available now</h2><div class="more-list">`
     + moreRow('', 'Share my data', 'Move your countdowns to another device', '', 'news-share')
     + moreRow('#/themes', 'Theme Studio', 'Design your own colors and fonts')
@@ -4145,6 +4478,38 @@ function renderNews() {
     + '</div></section>';
   $('#news-share').addEventListener('click', openShareData);
 }
+function renderAuthPage(createAccount) {
+  const prompt = accountPrompt
+    ? `<div class="account-required-note"><strong>Sign in or create an account to continue</strong><p>${esc(accountPrompt)}.</p></div>`
+    : '';
+  const pageTitle = createAccount ? 'Create account' : 'Sign in';
+  let content;
+  if (cloudUser) {
+    content = `<p>Signed in as <strong>${esc(cloudUser.displayName || cloudUser.email || 'Google account')}</strong></p><p role="status">${esc(cloudStatus)}</p>${cloudError ? `<p class="form-error account-error">${esc(cloudError)}</p>` : ''}<button class="button secondary-button small-button" type="button" id="account-sign-out">Sign out</button>`;
+  } else if (cloudAuth) {
+    content = `<p>${createAccount ? 'Create an account to sync countdowns, customize themes and emojis, and share.' : 'Sign in to sync your countdowns, customize themes and emojis, and share.'}</p><p role="status">${esc(cloudStatus)}</p>${cloudError ? `<p class="form-error account-error">${esc(cloudError)}</p>` : ''}<form id="auth-form">${createAccount ? '<div class="field"><label for="auth-name">Name</label><input id="auth-name" type="text" autocomplete="name" maxlength="80" required></div>' : ''}<div class="field"><label for="auth-email">Email</label><input id="auth-email" type="email" autocomplete="email" required></div><div class="field"><label for="auth-password">${createAccount ? 'Create password' : 'Password'}</label><input id="auth-password" type="password" autocomplete="${createAccount ? 'new-password' : 'current-password'}" minlength="6" required></div><p id="auth-error" class="form-error" role="alert" hidden></p><button class="button" type="submit">${createAccount ? 'Create account' : 'Sign in'}</button></form><button class="button secondary-button" type="button" id="google-auth" style="width:100%;margin-top:10px">${createAccount ? 'Sign up with Google' : 'Continue with Google'}</button>${createAccount ? '<p class="small-note">Google sign-up uses your Google profile name.</p>' : ''}<p class="account-switch">${createAccount ? 'Already have an account?' : 'New to Downcount?'} <a href="${esc(authPageHref(createAccount ? '/account' : '/create-account'))}">${createAccount ? 'Sign in' : 'Create account'}</a></p>`;
+  } else {
+    content = `<p role="status">${esc(cloudStatus)}</p>${cloudError ? `<p class="form-error account-error">${esc(cloudError)}</p>` : ''}`;
+  }
+
+  app.innerHTML = `<section class="page"><div class="form-card account-card"><a class="back" href="#/">← Back to countdowns</a><h1>${pageTitle}</h1>${prompt}${content}</div></section>`;
+  const authForm = $('#auth-form');
+  if (authForm) {
+    authForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      handleEmailAuth(createAccount ? 'create' : 'signin');
+    });
+    $('#google-auth').addEventListener('click', handleGoogleAuth);
+  }
+  const signOutButton = $('#account-sign-out');
+  if (signOutButton) signOutButton.addEventListener('click', async () => {
+    try { await cloudAuth.signOut(); }
+    catch (error) { showNotice(`Could not sign out: ${authErrorMessage(error)}`); }
+  });
+}
+
+function renderAccountPage() { renderAuthPage(false); }
+function renderCreateAccountPage() { renderAuthPage(true); }
 
 function renderSettings() {
   const pref = getThemePref();
@@ -4160,7 +4525,10 @@ function renderSettings() {
   const customAnims = readCustomAnims();
   const customEmojis = readCustomEmojis();
 
-  app.innerHTML = `<section class="page"><a class="back" href="#/more">← More</a><h1 class="page-title">Settings</h1>`
+  const accountCard = `<div class="settings-card"><h3>Account & Cloud Sync</h3><p>${cloudUser ? `Signed in as <strong>${esc(cloudUser.displayName || cloudUser.email || 'Google account')}</strong>` : 'Sign in or create an account to customize countdowns and sync across devices.'}</p><p role="status">${esc(cloudStatus)}</p>${cloudUser ? '<a class="button secondary-button small-button" href="#/account">Manage account</a>' : '<div class="row"><a class="button secondary-button small-button" href="#/account">Sign in</a><a class="button secondary-button small-button" href="#/create-account">Create account</a></div>'}</div>`;
+
+  app.innerHTML = `<section class="page"><h1 class="page-title">Settings</h1>`
+    + accountCard
     + `<div class="settings-card"><h3>Cool Features & Pro Extras (Opt-In)</h3><p>All extra features below are <strong>off by default</strong> so Downcount stays clean until you turn them on here.</p>`
     + `<div class="opt-row" style="padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:12px"><span><strong>Enable All Cool Extras</strong></span><button type="button" class="toggle ${allOn ? 'on' : ''}" id="toggle-all-extras"></button></div>`
     + `<div class="opt-row"><span>3D Flip Clock, SVG Progress Rings & Tenths (.0)</span><button type="button" class="toggle ${ex.clockModes ? 'on' : ''}" data-extra-toggle="clockModes"></button></div>`
@@ -4175,10 +4543,10 @@ function renderSettings() {
     + (soundOn ? `<div class="field" style="margin-bottom:12px"><label>Synthesized Audio Chime</label><div class="seg">${SOUND_STYLES.map(([k, l]) => `<button type="button" data-sound-style="${k}" class="${soundStyle === k ? 'on' : ''}">${l}</button>`).join('')}</div></div><button class="button secondary-button small-button" type="button" id="test-chime" style="flex:0 0 auto;width:auto">Test Sound & Finale</button>` : '')
     + `</div>`
     + `<div class="settings-card"><h3>Appearance</h3><div class="seg" id="theme-seg">${[['auto', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<button type="button" data-theme-pref="${v}" class="${pref === v ? 'on' : ''}">${l}</button>`).join('')}</div></div>`
-    + `<div class="settings-card"><h3>Custom Themes, Animations & Emojis</h3><p>You have <strong>${customThemes.length}</strong> custom theme${customThemes.length === 1 ? '' : 's'}, <strong>${customAnims.length}</strong> custom animation${customAnims.length === 1 ? '' : 's'}, and <strong>${customEmojis.length}</strong> custom uploaded emoji${customEmojis.length === 1 ? '' : 's'}.</p><div class="row"><a class="button secondary-button" href="#/themes">Theme Studio</a><a class="button secondary-button" href="#/animations">Animation Maker</a><button class="button secondary-button" id="manage-emojis-btn" type="button">Manage Emojis</button></div></div>`
+    + `<div class="settings-card"><h3>Custom Themes, Animations & Emojis</h3><p>You have <strong>${customThemes.length}</strong> custom theme${customThemes.length === 1 ? '' : 's'}, <strong>${customAnims.length}</strong> custom animation${customAnims.length === 1 ? '' : 's'}, and <strong>${customEmojis.length}</strong> custom uploaded emoji${customEmojis.length === 1 ? '' : 's'}.</p>${cloudUser ? '<div class="row"><a class="button secondary-button" href="#/themes">Theme Studio</a><a class="button secondary-button" href="#/animations">Animation Maker</a><button class="button secondary-button" id="manage-emojis-btn" type="button">Manage Emojis</button></div>' : '<p>Sign in or create an account to use custom themes, animations and emojis.</p><div class="row"><a class="button secondary-button small-button" href="#/account">Sign in</a><a class="button secondary-button small-button" href="#/create-account">Create account</a></div>'}</div>`
     + `<div class="settings-card"><h3>Notifications</h3><p>${permText}</p>${perm === 'default' ? '<button class="button secondary-button" id="enable-notif" type="button">Enable notifications</button>' : ''}</div>`
     + `<div class="settings-card"><h3>App & Offline</h3><p>${standalone ? 'Downcount is running as an installed app.' : 'Install Downcount to launch it instantly from your home screen or dock.'}</p>${standalone ? '' : '<button class="button secondary-button" id="install-2" type="button">Download app</button>'}</div>`
-    + `<div class="settings-card"><h3>Backup & Data</h3><p>Your countdowns, custom themes, uploaded emojis and settings are saved locally in this browser. Use Share my data to move them to another device.</p><div class="row"><button class="button" id="share-data" type="button" style="flex:1 1 100%">Share my data</button><button class="button secondary-button" id="export-data" type="button">Export Full Backup</button><button class="button secondary-button" id="import-data" type="button">Import Backup</button><button class="button secondary-button danger" id="clear-data" type="button">Clear all</button></div><p class="fine">Downcount v4 · Built with vanilla JS & CSS · Clean, private & local-first.</p></div></section>`;
+    + `<div class="settings-card"><h3>Backup & Data</h3><p>Your countdowns, custom themes, uploaded emojis and settings are saved locally${cloudUser ? ' and synced to your account when signed in' : ' in this browser'}. Use Share my data to move them to another device.</p><div class="row"><button class="button secondary-button" id="share-data" type="button" style="flex:1 1 100%">Share my data</button><button class="button secondary-button" id="export-data" type="button">Export Full Backup</button><button class="button secondary-button" id="import-data" type="button">Import Backup</button><button class="button secondary-button danger" id="clear-data" type="button">Clear all</button></div><p class="fine">Downcount v4 · Built with vanilla JS & CSS · Clean, private & local-first.</p></div></section>`;
 
   $('#toggle-all-extras').addEventListener('click', () => {
     const target = !allOn;
@@ -4207,7 +4575,8 @@ function renderSettings() {
   });
   const testBtn = $('#test-chime');
   if (testBtn) testBtn.addEventListener('click', () => { playChime(); celebrateFinale('🎉'); });
-  $('#manage-emojis-btn').addEventListener('click', () => openEmojiPickerModal('✨', () => renderSettings()));
+  const manageEmojisButton = $('#manage-emojis-btn');
+  if (manageEmojisButton) manageEmojisButton.addEventListener('click', () => openEmojiPickerModal('✨', () => renderSettings()));
   const en = $('#enable-notif'); if (en) en.addEventListener('click', async () => { await Notification.requestPermission(); renderSettings(); });
   const ins = $('#install-2'); if (ins) ins.addEventListener('click', () => { location.hash = '/download'; });
 
@@ -4301,11 +4670,14 @@ function route() {
   closeNewMenu();
   syncExtrasShellUI();
   const { path } = parseHash();
+  if (!AUTH_PATHS.has(path)) accountPrompt = '';
   liveTitle = null; document.title = DEFAULT_TITLE;
   document.documentElement.classList.toggle('embed', path === '/embed');
   let tab = 'home';
   if (path === '/embed') renderEmbed();
   else if (path.startsWith('/countdown/')) renderCountdown();
+  else if (path === '/account' || path === '/login') { renderAccountPage(); tab = 'account'; }
+  else if (path === '/create-account') { renderCreateAccountPage(); tab = 'account'; }
   else if (path === '/themes') { renderThemeStudio(); tab = 'themes'; }
   else if (path === '/animations') { renderAnimationMaker(); tab = 'animations'; }
   else if (path === '/focus') { renderFocusStudio(); tab = 'focus'; }
@@ -4316,7 +4688,6 @@ function route() {
     renderForm(ev); tab = 'create';
   } else if (path === '/settings') { renderSettings(); tab = 'more'; }
   else if (path === '/more') { renderMore(); tab = 'more'; }
-  else if (path === '/login') { renderLogin(); tab = 'more'; }
   else if (path === '/news') { renderNews(); tab = 'more'; }
   else if (path === '/download') { renderDownload(); tab = 'more'; }
   else if (path.startsWith('/import/')) { renderImport(path.slice(8)); tab = 'more'; }
@@ -4330,8 +4701,29 @@ function route() {
   initReveal();
 }
 
+document.addEventListener('click', (event) => {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const link = target.closest('a[href^="#/"]');
+  if (!link) return;
+  const hash = link.getAttribute('href').slice(1);
+  const queryIndex = hash.indexOf('?');
+  const path = queryIndex < 0 ? hash : hash.slice(0, queryIndex);
+  if (!AUTH_PATHS.has(path)) return;
+  const params = new URLSearchParams(queryIndex < 0 ? '' : hash.slice(queryIndex + 1));
+  const returnTo = safeReturnPath(params.get('return') || '') || currentPageReturnTo();
+  const nextHash = authRouteHash(path, returnTo);
+  if (hash === nextHash) return;
+  event.preventDefault();
+  location.hash = nextHash;
+});
+
 window.addEventListener('hashchange', route);
-window.addEventListener('storage', (e) => { if ([STORAGE_KEY, CUSTOM_THEMES_KEY, CUSTOM_EMOJIS_KEY, EXTRAS_KEY].includes(e.key) && ['/', '/settings', '/themes'].includes(parseHash().path)) route(); });
+window.addEventListener('storage', (e) => {
+  if (e.key && CLOUD_KEYS.has(e.key)) scheduleCloudSync(e.key);
+  if ([...CLOUD_KEYS].includes(e.key) && ['/', '/settings', '/themes'].includes(parseHash().path)) route();
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { tickAll(); checkReminders(); } });
 
 const newMenu = $('#new-menu');
@@ -4409,6 +4801,7 @@ document.addEventListener('click', (e) => { if (e.target.closest('.toggle, .styl
 applyTheme();
 darkMq.addEventListener('change', applyTheme);
 themeButton.addEventListener('click', () => setThemePref(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'));
+if (!IS_EMBED) initializeFirebase();
 route();
 startTicker();
 
