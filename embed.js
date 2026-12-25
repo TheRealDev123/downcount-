@@ -7,7 +7,7 @@
   var s = document.currentScript;
   if (!s) return;
   var d = s.dataset || {};
-  var base = 'https://downcount.github.io/-/';
+  var base = 'https://downcount.github.io/';
   var title = d.title === '0' ? '0' : '1';
   var size = d.size === 'compact' ? 'compact' : 'wide';
   var q = new URLSearchParams({
