@@ -1,12 +1,13 @@
 /* Downcount embed loader (v3 with custom theme support).
-   Usage:
+   Usage:var base = s.src.replace(/embed\.js(\?.*)?$/, '');
+
      <script async src="https://YOUR-SITE/embed.js" data-name="Trip" data-end="1799999999000" data-style="sunset" data-emoji="✈️"></script>
    The countdown appears right where the script tag is. */
 (function () {
   var s = document.currentScript;
   if (!s) return;
   var d = s.dataset || {};
-  var base = s.src.replace(/embed\.js(\?.*)?$/, '');
+  var base = 'https://downcount.github.io/-/';
   var title = d.title === '0' ? '0' : '1';
   var size = d.size === 'compact' ? 'compact' : 'wide';
   var q = new URLSearchParams({
