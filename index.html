@@ -48,7 +48,7 @@
   </style>
   <script>
     (function () {
-      var NEW_BASE = 'https://downcount.github.io/-';
+      var NEW_BASE = 'https://downcount.github.io/';
       var isInstalled =
         window.navigator.standalone === true ||
         window.matchMedia('(display-mode: standalone)').matches ||
@@ -71,7 +71,7 @@
   <div class="card" id="message-card">
     <h1 id="title">Downcount has moved</h1>
     <p id="desc">Redirecting you to the new Downcount website…</p>
-    <a class="btn" id="go-link" href="https://downcount.github.io/-">Go to the new Downcount</a>
+    <a class="btn" id="go-link" href="https://downcount.github.io/">Go to the new Downcount</a>
     <p class="note" id="note"></p>
   </div>
 
@@ -86,7 +86,7 @@
         document.getElementById('title').textContent = 'Please install the new app';
         document.getElementById('desc').innerHTML =
           'This version of Downcount is no longer active and cannot be used. ' +
-          'Please uninstall this app, open <strong>downcount.github.io/-</strong> in your browser, ' +
+          'Please uninstall this app, open <strong>downcount.github.io/</strong> in your browser, ' +
           'and install the new version from that website.';
         link.textContent = 'Open downcount.github.io/-';
         document.getElementById('note').textContent =
