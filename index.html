@@ -3,52 +3,100 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#f6f7fb">
-  <meta name="color-scheme" content="light dark">
-  <meta name="description" content="Make a countdown for the moments that matter, design custom themes, upload custom emojis, share it, or embed it on your own website.">
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="apple-mobile-web-app-title" content="Downcount">
-  <link rel="manifest" href="./manifest.webmanifest">
-  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="./icons/icon.svg">
-  <title>Downcount — make every moment count</title>
-  <script>(function(){try{var d=document.documentElement,t=localStorage.getItem('downcount.theme.v2')||localStorage.getItem('downcount.theme');if(location.hash.indexOf('#/embed')===0)d.classList.add('embed');if(navigator.standalone||matchMedia('(display-mode: standalone)').matches)d.classList.add('standalone');d.dataset.theme=(t==='dark'||(t!=='light'&&matchMedia('(prefers-color-scheme: dark)').matches))?'dark':'light'}catch(e){}})()</script>
-  <link rel="stylesheet" href="./styles.css">
+  <meta name="theme-color" content="#171727">
+  <title>Downcount has moved</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #171727;
+      color: #f2f1ff;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      text-align: center;
+    }
+    .card {
+      max-width: 460px;
+      width: 100%;
+      background: #222236;
+      border: 1px solid #34344b;
+      border-radius: 22px;
+      padding: 32px 24px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, .4);
+    }
+    h1 { margin: 0 0 12px; font-size: 26px; letter-spacing: -.6px; }
+    p { margin: 0 0 20px; color: #a6a6bc; font-size: 14.5px; line-height: 1.6; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      min-height: 48px;
+      padding: 0 18px;
+      border-radius: 12px;
+      background: #6d5dfc;
+      color: #fff;
+      font-weight: 750;
+      text-decoration: none;
+      font-size: 15px;
+    }
+    .btn:hover { background: #5545e8; }
+    .note { margin-top: 14px; font-size: 12px; color: #777b91; }
+  </style>
+  <script>
+    (function () {
+      var NEW_BASE = 'https://downcount.github.io/-';
+      var isInstalled =
+        window.navigator.standalone === true ||
+        window.matchMedia('(display-mode: standalone)').matches ||
+        window.matchMedia('(display-mode: window-controls-overlay)').matches ||
+        window.matchMedia('(display-mode: fullscreen)').matches;
+
+      // Preserve query params and hash (share URLs, #/countdown/..., #/import/..., #share=...)
+      var targetUrl = NEW_BASE + window.location.search + window.location.hash;
+
+      window.__DOWNCOUNT_REDIRECT__ = { isInstalled: isInstalled, targetUrl: targetUrl };
+
+      // If opened in a normal browser (not installed app), redirect immediately
+      if (!isInstalled) {
+        window.location.replace(targetUrl);
+      }
+    })();
+  </script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-in">
-      <a class="brand" href="#/" aria-label="Downcount home"><span class="brand-mark">↘</span> downcount <span class="version-pill" id="pro-badge" hidden>EXTRAS ON</span></a>
-      <nav class="nav-actions" aria-label="Main navigation">
-        <a class="nav-link" href="#/" data-nav="home">Home</a>
-        <a class="nav-link" href="#/themes" data-nav="themes">Theme Studio</a>
-        <a class="nav-link" href="#/animations" data-nav="animations">Animation Maker</a>
-        <a class="nav-link" href="#/focus" data-nav="focus" id="nav-focus-link" hidden>Focus & Audio</a>
-        <a class="nav-link nav-cta nav-account" href="#/account" data-nav="account" id="nav-account-link">Sign in</a>
-        <a class="nav-link" href="#/more" data-nav="more">More</a>
-        <a class="nav-link nav-cta" href="#/create" data-nav="create">Create a countdown <span aria-hidden="true">↗</span></a>
-        <button class="install-button" id="install-app" type="button">Download app</button>
-        <button class="icon-button" id="theme-toggle" type="button" aria-label="Toggle color theme" title="Toggle color theme"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg></button>
-      </nav>
-    </div>
-  </header>
-  <div class="notice" id="app-notice" role="status" hidden></div>
-  <main id="app" aria-live="polite"></main>
-  <footer class="footer">Make every moment count. ▫ <span id="offline-indicator" hidden>· Offline ready</span></footer>
-  <nav class="tabbar" aria-label="App tabs">
-    <a href="#/" data-tab="home"><span aria-hidden="true"><svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v9.5h13V10"/></svg></span><small>Home</small></a>
-    <button type="button" class="tab-new" id="tab-new" data-tab="create" aria-haspopup="menu" aria-expanded="false" aria-controls="new-menu"><span aria-hidden="true">＋</span><small>New</small></button>
-    <a href="#/more" data-tab="more"><span aria-hidden="true"><svg viewBox="0 0 24 24" width="23" height="23" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/></svg></span><small>More</small></a>
-  </nav>
-  <div class="new-menu" id="new-menu" role="menu" aria-label="Create something new" hidden>
-    <a role="menuitem" href="#/create"><strong>New countdown</strong><small>Count down to a date</small></a>
-    <a role="menuitem" href="#/themes"><strong>New theme</strong><small>Design colors, fonts &amp; gradients</small></a>
-    <a role="menuitem" href="#/animations"><strong>Animation Maker</strong><small>Draw &amp; keyframe custom animations</small></a>
+  <div class="card" id="message-card">
+    <h1 id="title">Downcount has moved</h1>
+    <p id="desc">Redirecting you to the new Downcount website…</p>
+    <a class="btn" id="go-link" href="https://downcount.github.io/-">Go to the new Downcount</a>
+    <p class="note" id="note"></p>
   </div>
-  <div id="modal-root"></div>
-  <script src="./firebase-config.js"></script>
-  <script src="./app.js" defer></script>
+
+  <script>
+    (function () {
+      var info = window.__DOWNCOUNT_REDIRECT__;
+      var link = document.getElementById('go-link');
+      link.href = info.targetUrl;
+
+      if (info.isInstalled) {
+        // Block usage in the installed app and tell the user to install from the new site
+        document.getElementById('title').textContent = 'Please install the new app';
+        document.getElementById('desc').innerHTML =
+          'This version of Downcount is no longer active and cannot be used. ' +
+          'Please uninstall this app, open <strong>downcount.github.io/-</strong> in your browser, ' +
+          'and install the new version from that website.';
+        link.textContent = 'Open downcount.github.io/-';
+        document.getElementById('note').textContent =
+          'Your link destination is preserved when you tap the button above.';
+      } else {
+        // Fallback link in case instant redirect is blocked
+        document.getElementById('note').textContent =
+          'If you are not redirected automatically, tap the button above.';
+      }
+    })();
+  </script>
 </body>
 </html>
